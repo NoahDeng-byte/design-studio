@@ -256,6 +256,8 @@ interface PluginUpdateInfo {
 
 interface CanvasSnapshot {
   surfaceMode: 'global' | 'conversation';
+  hostMode?: 'antigravity' | 'codex' | 'standalone';
+  canvasUrl?: string;
   previewOrigin: string;
   workspaceDir: string | null;
   activeConversationId: string | null;
@@ -345,7 +347,69 @@ const ICONS = {
   close: svg('<path d="m4 4 8 8M12 4l-8 8"/>'),
 };
 
-const app = new App({ name: 'Design Studio', version: '1.0.0' }, {}, { autoResize: false });
+interface StandaloneBoot {
+  hostMode?: 'codex' | 'standalone';
+  token?: string;
+}
+
+const standaloneBoot = (window as any).__DS_STANDALONE__ as StandaloneBoot | undefined;
+const isStandaloneMode = Boolean(standaloneBoot?.token);
+const standaloneHostMode = standaloneBoot?.hostMode || 'codex';
+const hostAppLabel = standaloneHostMode === 'codex' ? 'Codex' : 'AI';
+const pasteShortcutLabel = /mac/i.test(navigator.platform || navigator.userAgent) ? '⌘V' : 'Ctrl+V';
+
+function createStandaloneClient(token: string) {
+  let themeHandler: ((ctx: any) => void) | null = null;
+  const mq = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null;
+  const getTheme = () => (mq && mq.matches ? 'dark' : 'light');
+
+  return {
+    ontoolinput: () => {},
+    ontoolresult: (_res: any) => {},
+    set onhostcontextchanged(fn: (ctx: any) => void) {
+      themeHandler = fn;
+    },
+    async connect() {
+      if (mq && typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', () => {
+          if (themeHandler) themeHandler({ theme: getTheme() });
+        });
+      }
+    },
+    getHostCapabilities() {
+      return { message: false, updateModelContext: false };
+    },
+    getHostContext() {
+      return { theme: getTheme() };
+    },
+    async callServerTool({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) {
+      const resp = await fetch('/__ds__/tool', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-DS-Token': token,
+        },
+        body: JSON.stringify({ name, arguments: args || {} }),
+      });
+      return resp.json();
+    },
+    async sendMessage(_msg: any) {
+      return { isError: true };
+    },
+    async updateModelContext(_ctx: any) {
+      return { isError: true };
+    },
+    async openLink(_opts: any) {
+      return { isError: true };
+    },
+  };
+}
+
+const app: any = isStandaloneMode
+  ? createStandaloneClient(standaloneBoot!.token!)
+  : new App({ name: 'Design Studio', version: '1.5.0' }, {}, { autoResize: false });
 
 const declaredSurface = (window as any).__DS_SURFACE__ as ('global' | 'conversation' | undefined);
 
@@ -431,6 +495,7 @@ rootEl.innerHTML = `
           </button>
         </nav>
         <div class="ds-rail-foot">
+          <button id="ds-home-back-canvas" class="ds-btn ds-btn-primary ds-hidden" type="button" style="width:100%;margin-bottom:8px">${ICONS.monitor}<span>返回当前画布</span></button>
           <button id="ds-home-open-local" class="ds-btn" type="button" style="width:100%">${ICONS.folder}<span>打开本地 HTML</span></button>
         </div>
       </aside>
@@ -769,8 +834,24 @@ function syncSse(origin: string | undefined) {
     sse = null;
   }
   try {
-    sse = new EventSource(`${origin}/__ds__/events`);
-    sse.addEventListener('reload', () => {
+    const query = isStandaloneMode ? '?client=standalone' : '';
+    sse = new EventSource(`${origin}/__ds__/events${query}`);
+    sse.addEventListener('reload', (ev) => {
+      let reason = '';
+      try {
+        reason = JSON.parse((ev as MessageEvent).data || '{}')?.reason || '';
+      } catch {}
+      if (isStandaloneMode && (reason === 'tool-open' || reason === 'tool-tabs')) {
+        surfaceMode = 'conversation';
+        globalView = 'preview';
+        specOpenedFromLibrary = false;
+        pinnedConversationId = null;
+        pinnedSource = 'none';
+        void refreshSnapshotAndFrame().then(() => {
+          showToast(reason === 'tool-open' ? `${hostAppLabel} 已更新画布` : `${hostAppLabel} 已更新画布标签`);
+        });
+        return;
+      }
       refreshSnapshotAndFrame();
     });
   } catch (err) {
@@ -936,7 +1017,9 @@ function renderPluginUpdateBanner() {
             <strong>Design Studio 已自动更新至 v${escapeHtml(pu.appliedVersion)}</strong>
             ${pu.previousVersion ? `<span class="ds-pill ds-tnum">v${escapeHtml(pu.previousVersion)} → v${escapeHtml(pu.appliedVersion)}</span>` : ''}
           </div>
-          <div class="ds-remote-update-msg">${escapeHtml(pu.releaseNotes || '重新打开面板即可使用新版本，你的个人设置、已订阅规范库和历史记录均完整保留。')}</div>
+          <div class="ds-remote-update-msg">${escapeHtml(pu.releaseNotes || (isStandaloneMode
+            ? `重启 ${hostAppLabel} 或重开对话后即可使用新版本，你的个人设置、已订阅规范库和历史记录均完整保留。`
+            : '重新打开面板即可使用新版本，你的个人设置、已订阅规范库和历史记录均完整保留。'))}</div>
         </div>
         <div class="ds-group">
           <button type="button" class="ds-btn ds-btn-sm" id="ds-btn-dismiss-plugin-upd">知道了</button>
@@ -976,6 +1059,10 @@ function renderGlobalHome() {
   specsUpdateDotEl.classList.toggle('ds-hidden', !snapshot.hasRemoteSpecUpdates);
   const puStatus = snapshot.pluginUpdate?.status;
   pluginUpdateDotEl.classList.toggle('ds-hidden', puStatus !== 'available' && puStatus !== 'applied');
+  const homeBackCanvasBtn = document.getElementById('ds-home-back-canvas');
+  if (homeBackCanvasBtn) {
+    homeBackCanvasBtn.classList.toggle('ds-hidden', !isStandaloneMode);
+  }
 
   document.querySelectorAll<HTMLElement>('[data-home-tab]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.homeTab === homeTab);
@@ -1042,13 +1129,14 @@ function renderGlobalHome() {
       <div class="ds-home-head">
         <div class="ds-home-title-wrap">
           <h1>全部原型</h1>
-          <p>按需求自动归类的可交互 HTML 原型作品，点击任意卡片进入全屏演示</p>
+          <p>${isStandaloneMode ? `在 ${hostAppLabel} 中生成的交互式 HTML 原型项目，点击任意卡片进入全屏画布预览与打钉子` : '按需求自动归类的可交互 HTML 原型作品，点击任意卡片进入全屏演示'}</p>
         </div>
         <div class="ds-home-controls">
           <div class="ds-search-box">
             ${ICONS.search}
             <input id="ds-home-search" class="ds-input" type="text" value="${escapeHtml(homeQuery)}" placeholder="搜索原型或页面…" />
           </div>
+          ${isStandaloneMode ? '' : `
           <div class="ds-seg" id="ds-scope-seg">
             <button type="button" class="ds-seg-btn ${snapshot.globalScopeFilter === 'project' ? 'is-active' : ''}" data-scope="project">当前项目</button>
             <button type="button" class="ds-seg-btn ${snapshot.globalScopeFilter === 'all' ? 'is-active' : ''}" data-scope="all">全部项目</button>
@@ -1057,6 +1145,7 @@ function renderGlobalHome() {
             <input id="ds-chk-archived" type="checkbox" ${snapshot.globalIncludeArchived ? 'checked' : ''} />
             <span>显示已归档</span>
           </label>
+          `}
         </div>
       </div>
       ${renderPluginUpdateBanner()}
@@ -1665,6 +1754,9 @@ function buildBriefInstructionText(chosen: SpecSummary[], forDirectPaste = false
   };
   if (forDirectPaste) {
     const names = chosen.map((s) => `「${s.name}」`).join('、');
+    if (isStandaloneMode) {
+      return `本次原型设计请先调用 Design Studio 的 get_active_spec 读取以下设计规范，严格按规范出稿，写完后调用 check_design_tokens 自检，再调用 open_design_canvas 在画布打开预览：${names}。\n\n本次需求：`;
+    }
     return `本次原型设计请严格遵循以下设计规范（多端页面各自套用对应规范，生成后在右侧 Design Studio 画布打开预览）：${names}。\n\n本次需求：`;
   }
   const specLines = chosen.map((s) => {
@@ -1765,7 +1857,9 @@ function renderEmptyState() {
   emptyTitleEl.textContent = '开始本轮原型设计';
   emptyDescEl.textContent = canAttach
     ? '勾选这次需求会用到的规范（支持多选，如 H5 + POS + 后台），勾选后会自动挂到左侧聊天输入框，直接描述需求即可。'
-    : '勾选这次需求会用到的规范（支持多选，如 H5 + POS + 后台），点下方一键复制后粘贴到左侧输入框，接着写需求即可。';
+    : (isStandaloneMode
+      ? `勾选这次需求会用到的规范（支持多选，如 H5 + POS + 后台），点下方复制后粘贴到 ${hostAppLabel} 聊天框并写上需求即可。`
+      : '勾选这次需求会用到的规范（支持多选，如 H5 + POS + 后台），点下方一键复制后粘贴到左侧输入框，接着写需求即可。');
 
   // Drop any IDs that no longer exist
   const validSpecIds = new Set(snapshot.specs.map((s) => s.id));
@@ -1828,14 +1922,14 @@ function renderEmptyState() {
         </div>
         <div class="ds-group">
           <button type="button" class="ds-link-btn" id="ds-brief-clear">清空</button>
-          <button type="button" class="ds-btn ds-btn-sm ds-btn-primary" id="ds-brief-copy">${ICONS.copy}<span>复制去左侧开聊</span></button>
+          <button type="button" class="ds-btn ds-btn-sm ds-btn-primary" id="ds-brief-copy">${ICONS.copy}<span>${isStandaloneMode ? `复制给 ${hostAppLabel} 开聊` : '复制去左侧开聊'}</span></button>
         </div>
       `;
     } else {
       briefStatusEl.className = 'ds-brief-status';
       briefStatusEl.innerHTML = `
         <div class="ds-brief-status-main">
-          <span>点上方卡片勾选本次要用的规范（新对话发出第一条消息前，选完一键复制贴到左侧即可）。</span>
+          <span>${isStandaloneMode ? `点上方卡片勾选本次要用的规范，选完一键复制贴到 ${hostAppLabel} 即可。` : '点上方卡片勾选本次要用的规范（新对话发出第一条消息前，选完一键复制贴到左侧即可）。'}</span>
         </div>
       `;
     }
@@ -1946,6 +2040,9 @@ function renderPinsBar() {
   pinMountedPillEl.classList.toggle('ds-hidden', !(openPins.length > 0 && canAttach));
   pinClearBtnEl.classList.toggle('ds-hidden', openPins.length === 0);
   pinSendBtnEl.classList.toggle('ds-hidden', openPins.length === 0);
+  if (openPins.length > 0) {
+    pinSendBtnEl.textContent = isStandaloneMode ? `复制给 ${hostAppLabel} 修改 →` : '发给 AI 修改 →';
+  }
   pinResolveAllBtnEl.classList.toggle('ds-hidden', !(openPins.length === 0 && sentPins.length > 0));
 
   pinListEl.classList.toggle('ds-hidden', !pinDrawerOpen);
@@ -1997,24 +2094,33 @@ function renderStudio(forceReloadFrame = false) {
   const isPage = snapshot.previewKind === 'page';
   const isSpec = snapshot.previewKind === 'spec';
 
-  topbarEl.classList.toggle('is-global', !isConv);
+  topbarEl.classList.toggle('is-global', !isConv || isStandaloneMode);
 
-  backBtnEl.classList.toggle('ds-hidden', isConv);
-  backDivEl.classList.toggle('ds-hidden', isConv);
-  studioTitleEl.classList.toggle('ds-hidden', isConv);
-  if (!isConv) {
+  const showBack = !isConv || isStandaloneMode;
+  backBtnEl.classList.toggle('ds-hidden', !showBack);
+  backDivEl.classList.toggle('ds-hidden', !showBack);
+  if (showBack) {
+    backBtnEl.innerHTML = isStandaloneMode && isConv && !specOpenedFromLibrary
+      ? `${ICONS.grid}<span>工作台</span>`
+      : `${ICONS.arrowLeft}<span>返回</span>`;
+    backBtnEl.title = isStandaloneMode && isConv ? '打开 Design Studio 工作台（管理规范库与全部原型）' : '返回首页';
+  }
+
+  const showTitle = !isConv || isStandaloneMode;
+  studioTitleEl.classList.toggle('ds-hidden', !showTitle);
+  if (showTitle) {
     const titleText = isSpec
       ? `${snapshot.activeSpec?.name || '规范手册'} · 规范手册`
-      : (snapshot.activeConversationMeta?.title || snapshot.currentTitle || '本地 HTML 预览');
+      : (snapshot.activeConversationMeta?.title || snapshot.activeConversationTitle || snapshot.currentTitle || '本地 HTML 预览');
     studioTitleEl.textContent = titleText;
     studioTitleEl.title = titleText;
   }
 
-  const showArchivedChip = !isConv && isPage && Boolean(snapshot.activeConversationMeta?.archived);
+  const showArchivedChip = !isConv && !isStandaloneMode && isPage && Boolean(snapshot.activeConversationMeta?.archived);
   studioArchivedEl.classList.toggle('ds-hidden', !showArchivedChip);
 
-  convLockEl.classList.toggle('ds-hidden', !isConv);
-  if (isConv) {
+  convLockEl.classList.toggle('ds-hidden', !isConv || isStandaloneMode);
+  if (isConv && !isStandaloneMode) {
     if (isDraftConversation) {
       convLockEl.classList.remove('is-calibratable');
       convLockEl.disabled = true;
@@ -2043,15 +2149,20 @@ function renderStudio(forceReloadFrame = false) {
   const showBackProto = isSpec && (isConv || (!specOpenedFromLibrary && Boolean(snapshot.activePagePath)));
   backProtoBtnEl.classList.toggle('ds-hidden', !showBackProto);
   backProtoBtnEl.innerHTML = `${ICONS.arrowLeft}<span>${snapshot.activePagePath ? '返回原型' : '返回'}</span>`;
-  locateConvBtnEl.classList.toggle('ds-hidden', isConv || !isPage || !snapshot.activeConversationMeta);
+  locateConvBtnEl.classList.toggle('ds-hidden', isConv || isStandaloneMode || !isPage || !snapshot.activeConversationMeta);
   annotateBtnEl.classList.toggle('ds-hidden', !isConv || !isPage);
-  sourceBtnEl.classList.toggle('ds-hidden', !isConv || !isPage);
+  sourceBtnEl.classList.toggle('ds-hidden', !isConv || isStandaloneMode || !isPage);
 
   const showReveal = isPage && Boolean(snapshot.activePagePath);
   revealBtnEl.classList.toggle('ds-hidden', !showReveal);
-  const showMore = !isConv && isPage && Boolean(snapshot.activePagePath);
+  const showMore = (!isConv || isStandaloneMode) && isPage && Boolean(snapshot.activePagePath);
   moreBtnEl.classList.toggle('ds-hidden', !showMore);
   if (!showMore) moreMenuOpen = false;
+  if (isStandaloneMode) {
+    document.title = isPage && snapshot.currentTitle
+      ? `${snapshot.currentTitle} · Design Studio`
+      : 'Design Studio · 原型画布';
+  }
 
   renderViewports();
   renderTokenBadge();
@@ -2278,9 +2389,36 @@ function buildCleanHumanPinMessage(openPins: ConversationPinItem[]) {
   return lines.join('\n');
 }
 
+function buildStandalonePinPrompt(openPins: ConversationPinItem[]) {
+  const humanBody = buildCleanHumanPinMessage(openPins);
+  return `请先调用 Design Studio 的 get_design_pins 读取画布上这 ${openPins.length} 条批注的精确元素定位与对应规范，按规范精准修改页面、体检通过后再调用 open_design_canvas 刷新画布。\n\n${humanBody}`;
+}
+
 async function submitPinsToAi() {
   const openPins = getAllConversationPins().filter((p) => p.status !== 'sent');
   if (!openPins.length) return;
+
+  if (isStandaloneMode) {
+    const promptText = buildStandalonePinPrompt(openPins);
+    pinSendBtnEl.disabled = true;
+    pinSendBtnEl.textContent = '复制中…';
+    try {
+      const copied = await copyText(promptText);
+      await updateConversationPins('mark_all_open_sent', {}, false);
+      annotateMode = false;
+      render(false);
+      showToast(copied
+        ? `已复制修改指令！切回 ${hostAppLabel} 按 ${pasteShortcutLabel} 回车即可精准修改`
+        : `批注已转入「待验收」，切回 ${hostAppLabel} 说「按画布批注修改」即可`);
+    } catch (err) {
+      console.error('[design-studio] standalone pin submit failed:', err);
+      showToast('操作失败，请重试');
+    } finally {
+      pinSendBtnEl.disabled = false;
+      pinSendBtnEl.textContent = `复制给 ${hostAppLabel} 修改 →`;
+    }
+    return;
+  }
 
   const caps = app.getHostCapabilities();
   if (!caps?.message) {
@@ -2366,7 +2504,13 @@ async function openLocalTarget(targetPath: string) {
       snapshot = res.structuredContent as unknown as CanvasSnapshot;
       openModalVisible = false;
       openModalEl.classList.add('ds-hidden');
-      if (surfaceMode === 'global') {
+      if (isStandaloneMode) {
+        surfaceMode = 'conversation';
+        pinnedConversationId = snapshot.activeConversationId || null;
+        pinnedSource = pinnedConversationId ? 'exact' : 'none';
+        specOpenedFromLibrary = false;
+        globalView = 'preview';
+      } else if (surfaceMode === 'global') {
         specOpenedFromLibrary = false;
         globalView = 'preview';
       }
@@ -2946,25 +3090,34 @@ function renderOpenModal() {
   }
 }
 
-async function copyText(text: string) {
+async function copyText(text: string): Promise<boolean> {
   try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      ta.remove();
-      return ok;
-    } catch {
-      return false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
     }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (ok) return true;
+  } catch {}
+  if (isStandaloneMode) {
+    try {
+      const res = await app.callServerTool({
+        name: 'app_copy_to_clipboard',
+        arguments: { text },
+      });
+      return Boolean((res?.structuredContent as any)?.ok);
+    } catch {}
   }
+  return false;
 }
 
 // Home Rail & Lobby events
@@ -2982,6 +3135,14 @@ brandVerEl.addEventListener('click', () => {
 
 document.getElementById('ds-home-open-local')!.addEventListener('click', () => openFileModal('file'));
 
+document.getElementById('ds-home-back-canvas')?.addEventListener('click', async () => {
+  closeHeaderPopovers();
+  specOpenedFromLibrary = false;
+  surfaceMode = 'conversation';
+  globalView = 'preview';
+  await refreshSnapshotAndFrame();
+});
+
 homeInnerEl.addEventListener('click', async (e) => {
   const target = e.target as HTMLElement;
 
@@ -2997,6 +3158,11 @@ homeInnerEl.addEventListener('click', async (e) => {
       snapshot = res.structuredContent as unknown as CanvasSnapshot;
       specOpenedFromLibrary = false;
       closeHeaderPopovers();
+      if (isStandaloneMode) {
+        surfaceMode = 'conversation';
+        pinnedConversationId = convId;
+        pinnedSource = 'exact';
+      }
       globalView = 'preview';
       render(true);
     }
@@ -3257,9 +3423,15 @@ homeInnerEl.addEventListener('change', async (e) => {
 });
 
 // Studio Preview events
-backBtnEl.addEventListener('click', () => {
+backBtnEl.addEventListener('click', async () => {
   closeHeaderPopovers();
   specOpenedFromLibrary = false;
+  if (isStandaloneMode) {
+    surfaceMode = 'global';
+    globalView = 'home';
+    await refreshSnapshotAndFrame();
+    return;
+  }
   globalView = 'home';
   render(false);
 });
@@ -3666,19 +3838,27 @@ calListEl.addEventListener('click', async (e) => {
 
 tokenFixBtnEl.addEventListener('click', async () => {
   if (!snapshot?.activePagePath || !snapshot.tokenCheck.issues.length) return;
-  if (!app.getHostCapabilities()?.message) {
-    showToast('请在对话侧边栏中点击此按钮发给 AI 修复');
-    return;
-  }
   const issuesText = snapshot.tokenCheck.issues
     .slice(0, 15)
     .map((i) => `- 第 ${i.line} 行：${i.message}`)
     .join('\n');
+  const fixPrompt = `请修复 ${snapshot.activePagePath} 中违反「${snapshot.activeSpec?.name || ''}」规范的样式问题：\n${issuesText}\n改完后请重新体检并调用 open_design_canvas 刷新画布。`;
+  if (isStandaloneMode) {
+    const copied = await copyText(fixPrompt);
+    tokenPanelOpen = false;
+    renderTokenBadge();
+    showToast(copied ? `已复制修复指令，切回 ${hostAppLabel} 按 ${pasteShortcutLabel} 回车即可修复` : '复制失败，请手动查看问题列表');
+    return;
+  }
+  if (!app.getHostCapabilities()?.message) {
+    showToast('请在对话侧边栏中点击此按钮发给 AI 修复');
+    return;
+  }
   await app.sendMessage({
     role: 'user',
     content: [{
       type: 'text',
-      text: `请修复 ${snapshot.activePagePath} 中违反「${snapshot.activeSpec?.name || ''}」规范的样式问题：\n${issuesText}\n改完后请重新体检并调用 open_design_canvas 刷新画布。`,
+      text: fixPrompt,
     }],
   });
   tokenPanelOpen = false;
@@ -3741,7 +3921,9 @@ emptyEl.addEventListener('click', async (e) => {
     if (!chosen.length) return;
     const text = buildBriefInstructionText(chosen, true);
     const ok = await copyText(text);
-    showToast(ok ? '已复制规范指令，粘贴到左侧输入框并接着写需求即可' : '复制失败');
+    showToast(ok
+      ? (isStandaloneMode ? `已复制规范指令，切回 ${hostAppLabel} 按 ${pasteShortcutLabel} 并接着写需求即可` : '已复制规范指令，粘贴到左侧输入框并接着写需求即可')
+      : '复制失败');
     return;
   }
 
@@ -4098,6 +4280,10 @@ function extractHostConversationId(ctx: any): string | null {
 }
 
 function resolveSurfaceFromHost() {
+  if (isStandaloneMode) {
+    isDraftConversation = false;
+    return;
+  }
   const caps = app.getHostCapabilities();
   if (declaredSurface === 'global' || declaredSurface === 'conversation') {
     surfaceMode = declaredSurface;
@@ -4149,6 +4335,25 @@ async function init() {
   resolveSurfaceFromHost();
   const ctx = app.getHostContext();
   applyHostTheme(ctx);
+
+  if (isStandaloneMode) {
+    surfaceMode = 'conversation';
+    globalView = 'preview';
+    await refreshSnapshotAndFrame();
+    if (!snapshot || snapshot.previewKind === 'empty') {
+      const snap = snapshot as CanvasSnapshot | null;
+      if (snap && snap.specs.length === 0) {
+        surfaceMode = 'global';
+        globalView = 'home';
+        homeTab = 'specs';
+        await refreshSnapshotAndFrame();
+      }
+    }
+    maybeAutoCheckRemoteSpecs();
+    maybeAutoCheckPluginUpdate();
+    return;
+  }
+
   const hostConvId = extractHostConversationId(ctx);
   if (surfaceMode === 'conversation' && hostConvId) {
     isDraftConversation = false;

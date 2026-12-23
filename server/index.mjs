@@ -1,7 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -74,18 +75,63 @@ function loadPluginMeta(dataDir, pluginRoot = PLUGIN_ROOT) {
   };
 }
 
-function readUiHtml(surface) {
+function readUiHtml(surface, extraBootScript = '') {
   let html = '';
   if (fs.existsSync(UI_HTML_PATH)) {
     html = fs.readFileSync(UI_HTML_PATH, 'utf8');
   } else {
     html = '<!doctype html><html><body><p>Design Studio UI 尚未构建，请运行 npm run build:ui。</p></body></html>';
   }
-  const bootTag = `<script>window.__DS_SURFACE__=${JSON.stringify(surface)};</script>`;
+  const bootTag = `<script>window.__DS_SURFACE__=${JSON.stringify(surface)};${extraBootScript}</script>`;
   if (/<head[^>]*>/i.test(html)) {
     return html.replace(/<head[^>]*>/i, (m) => `${m}${bootTag}`);
   }
   return `${bootTag}${html}`;
+}
+
+function findCommonDirectory(filePaths) {
+  const dirs = filePaths
+    .filter(Boolean)
+    .map((p) => path.dirname(path.resolve(p)));
+  if (!dirs.length) return null;
+  let common = dirs[0];
+  for (let i = 1; i < dirs.length; i++) {
+    while (common && common !== path.dirname(common)) {
+      if (dirs[i] === common || dirs[i].startsWith(common + path.sep)) break;
+      common = path.dirname(common);
+    }
+  }
+  return common || dirs[0];
+}
+
+function makeCodexScopeId(scopeDir) {
+  const normalized = path.resolve(scopeDir || os.homedir());
+  const hash = crypto.createHash('sha1').update(normalized).digest('hex').slice(0, 10);
+  return `codex:${hash}`;
+}
+
+function writeSystemClipboard(text) {
+  return new Promise((resolve) => {
+    const str = String(text ?? '');
+    let cmd = null;
+    let args = [];
+    if (process.platform === 'darwin') {
+      cmd = 'pbcopy';
+    } else if (process.platform === 'win32') {
+      cmd = 'clip';
+    } else {
+      resolve(false);
+      return;
+    }
+    try {
+      const child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'] });
+      child.on('error', () => resolve(false));
+      child.on('close', (code) => resolve(code === 0));
+      child.stdin.end(str, 'utf8');
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function parseArg(argv, prefix) {
@@ -189,17 +235,22 @@ function mergePageLists(primaryList, extraList) {
 
 async function main() {
   const argv = process.argv.slice(2);
+  const rawHost = (parseArg(argv, '--host=') || process.env.DESIGN_STUDIO_HOST || 'antigravity').trim().toLowerCase();
+  const hostMode = rawHost === 'codex' || rawHost === 'standalone' ? rawHost : 'antigravity';
+  const isStandaloneHost = hostMode !== 'antigravity';
+  const noOpenBrowser = argv.includes('--no-open-browser') || process.env.DESIGN_STUDIO_NO_OPEN === '1';
   const dataDir = parseArg(argv, '--data-dir=');
   const appDataDir = getAppDataDir(parseArg(argv, '--app-data-dir='));
   const activePluginRoot = parseArg(argv, '--plugin-root=')
     ? path.resolve(parseArg(argv, '--plugin-root='))
     : PLUGIN_ROOT;
   const customUpdateFeedUrl = parseArg(argv, '--update-feed-url=') || null;
-  const store = createStateStore(dataDir);
+  const store = createStateStore(dataDir, { hostMode });
   const remoteSpecCacheRoot = path.join(path.dirname(store.statePath), 'remote-specs');
   const updatesWorkDir = path.join(path.dirname(store.statePath), 'updates');
   const bootMeta = loadPluginMeta(store.statePath, activePluginRoot);
   const runningVersion = bootMeta.version;
+  const localToolHandlers = new Map();
 
   function buildPluginUpdateInfo(state) {
     const raw = state.pluginUpdateState && typeof state.pluginUpdateState === 'object'
@@ -254,6 +305,21 @@ async function main() {
   };
 
   const preview = await startPreviewServer({
+    hostMode,
+    getAppHtml: ({ hostMode: hm, token }) => readUiHtml(
+      'conversation',
+      `window.__DS_STANDALONE__=${JSON.stringify({ hostMode: hm, token })};`,
+    ),
+    onToolCall: async (name, toolArgs) => {
+      if (!name || !name.startsWith('app_')) {
+        return { isError: true, content: [{ type: 'text', text: `不允许的工具调用：${name}` }] };
+      }
+      const handler = localToolHandlers.get(name);
+      if (typeof handler !== 'function') {
+        return { isError: true, content: [{ type: 'text', text: `未找到工具：${name}` }] };
+      }
+      return handler(toolArgs || {}, {});
+    },
     getContext: () => {
       const state = store.load();
       const { specs } = discoverSpecsForState(state, state.workspaceDir);
@@ -279,7 +345,108 @@ async function main() {
     },
   });
 
-  console.error(`[design-studio] preview HTTP server listening at ${preview.origin}`);
+  console.error(`[design-studio] preview HTTP server listening at ${preview.origin} (host=${hostMode})`);
+
+  function resolveCodexScope({ explicitId, workspaceDir, pagePaths = [], state }) {
+    if (explicitId) {
+      return {
+        scopeId: explicitId,
+        projectTitle: state.conversationStates?.[explicitId]?.projectTitle || explicitId,
+        scopeDir: state.conversationStates?.[explicitId]?.workspaceDir || workspaceDir || null,
+      };
+    }
+    const existingPages = pagePaths.filter(Boolean).map((p) => path.resolve(p));
+    // Reuse an existing codex:* project scope if one already owns any of these pages
+    if (existingPages.length > 0) {
+      const convStates = state.conversationStates || {};
+      const pageSet = new Set(existingPages);
+      for (const [cid, cs] of Object.entries(convStates)) {
+        if (!cid.startsWith('codex:')) continue;
+        const owned = [
+          ...(Array.isArray(cs?.extraPages) ? cs.extraPages.map((p) => p?.path) : []),
+          ...(Array.isArray(cs?.hiddenPages) ? cs.hiddenPages : []),
+          cs?.activePagePath,
+        ].filter(Boolean).map((p) => path.resolve(p));
+        if (owned.some((p) => pageSet.has(p))) {
+          const scopeDir = cs.workspaceDir || findCommonDirectory(existingPages);
+          return {
+            scopeId: cid,
+            projectTitle: cs.projectTitle || (scopeDir ? path.basename(scopeDir) : 'Codex 原型'),
+            scopeDir,
+          };
+        }
+      }
+      const commonDir = findCommonDirectory(existingPages);
+      const scopeDir = commonDir || workspaceDir || os.homedir();
+      return {
+        scopeId: makeCodexScopeId(scopeDir),
+        projectTitle: path.basename(scopeDir) || 'Codex 原型',
+        scopeDir,
+      };
+    }
+    if (state.lastCodexScopeId && state.conversationStates?.[state.lastCodexScopeId]) {
+      const cs = state.conversationStates[state.lastCodexScopeId];
+      return {
+        scopeId: state.lastCodexScopeId,
+        projectTitle: cs.projectTitle || (cs.workspaceDir ? path.basename(cs.workspaceDir) : 'Codex 原型'),
+        scopeDir: cs.workspaceDir || workspaceDir || null,
+      };
+    }
+    if (workspaceDir) {
+      const resolvedWs = path.resolve(workspaceDir);
+      return {
+        scopeId: makeCodexScopeId(resolvedWs),
+        projectTitle: path.basename(resolvedWs) || 'Codex 原型',
+        scopeDir: resolvedWs,
+      };
+    }
+    return {
+      scopeId: 'codex:default',
+      projectTitle: 'Codex 原型工作台',
+      scopeDir: null,
+    };
+  }
+
+  function buildCodexVirtualConvIndex(state, effectiveWorkspace) {
+    const convStates = state.conversationStates || {};
+    const allTopLevel = [];
+    for (const [cid, cs] of Object.entries(convStates)) {
+      if (!cid.startsWith('codex:')) continue;
+      const merged = mergePageLists(
+        cs?.extraPages || [],
+        cs?.activePagePath ? [{ path: cs.activePagePath }] : [],
+      );
+      if (!merged.length) continue;
+      const wsDir = cs?.workspaceDir || findCommonDirectory(merged.map((p) => p.path));
+      const updatedAtMs = Number(cs?.updatedAtMs)
+        || Math.max(...merged.map((p) => { try { return fs.statSync(p.path).mtimeMs; } catch { return 0; } }), 0);
+      allTopLevel.push({
+        conversationId: cid,
+        title: cs?.projectTitle || (wsDir ? path.basename(wsDir) : 'Codex 原型'),
+        archived: false,
+        inCurrentProject: Boolean(
+          !effectiveWorkspace
+          || (wsDir && (path.resolve(wsDir) === path.resolve(effectiveWorkspace) || path.resolve(wsDir).startsWith(path.resolve(effectiveWorkspace) + path.sep))),
+        ),
+        workspacePaths: wsDir ? [wsDir] : [],
+        updatedAtMs,
+        lastUserViewMs: updatedAtMs,
+        producedCount: merged.length,
+        artifactCount: merged.length,
+        artifacts: merged,
+      });
+    }
+    allTopLevel.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return {
+      allTopLevel,
+      conversationsWithArtifacts: allTopLevel,
+      filteredConversations: allTopLevel,
+      latestConversationId: (state.lastCodexScopeId && allTopLevel.some((c) => c.conversationId === state.lastCodexScopeId))
+        ? state.lastCodexScopeId
+        : (allTopLevel[0]?.conversationId || null),
+      resolveRootId: (id) => id,
+    };
+  }
 
   function getExcludedRoots(state) {
     const remoteCaches = (state.remoteSpecSources || []).map((s) => s.cacheDir).filter(Boolean);
@@ -301,9 +468,11 @@ async function main() {
         globalState: nextGlobal,
       };
     }
-    const targetConvId = conversationId
-      || detectActiveConversationId({ appDataDir, workspaceDir: state.workspaceDir })
-      || state.lastConversationId;
+    const targetConvId = isStandaloneHost
+      ? (conversationId || state.lastCodexScopeId || 'codex:default')
+      : (conversationId
+        || detectActiveConversationId({ appDataDir, workspaceDir: state.workspaceDir })
+        || state.lastConversationId);
     if (!targetConvId) {
       const patch = updater({
         activePagePath: state.activePagePath,
@@ -331,10 +500,13 @@ async function main() {
     const nextConv = updater({ ...existing });
     return {
       ...state,
-      lastConversationId: targetConvId,
+      ...(isStandaloneHost ? { lastCodexScopeId: targetConvId } : { lastConversationId: targetConvId }),
       conversationStates: {
         ...state.conversationStates,
-        [targetConvId]: nextConv,
+        [targetConvId]: {
+          ...nextConv,
+          ...(isStandaloneHost ? { updatedAtMs: Date.now() } : {}),
+        },
       },
     };
   }
@@ -382,6 +554,8 @@ async function main() {
 
       return {
         surfaceMode: 'conversation',
+        hostMode,
+        canvasUrl: preview.appUrl,
         previewOrigin: preview.origin,
         workspaceDir: effectiveWorkspace || null,
         activeConversationId: null,
@@ -440,14 +614,16 @@ async function main() {
     const globalScopeFilter = g.globalScopeFilter === 'all' ? 'all' : 'project';
     const globalIncludeArchived = Boolean(g.globalIncludeArchived);
 
-    const convIndex = indexConversations({
-      appDataDir,
-      excludedRoots: getExcludedRoots(state),
-      workspaceDir: effectiveWorkspace,
-      scopeFilter: effectiveMode === 'global' ? globalScopeFilter : 'all',
-      includeArchived: effectiveMode === 'global' ? globalIncludeArchived : true,
-      maxConversations: 80,
-    });
+    const convIndex = isStandaloneHost
+      ? buildCodexVirtualConvIndex(state, effectiveWorkspace)
+      : indexConversations({
+          appDataDir,
+          excludedRoots: getExcludedRoots(state),
+          workspaceDir: effectiveWorkspace,
+          scopeFilter: effectiveMode === 'global' ? globalScopeFilter : 'all',
+          includeArchived: effectiveMode === 'global' ? globalIncludeArchived : true,
+          maxConversations: 80,
+        });
 
     let activeConversationId = null;
     let activeConversationTitle = '';
@@ -524,12 +700,14 @@ async function main() {
       currentContextConvId = activeConversationId;
     } else {
       const hasExplicitId = Boolean(conversationId);
-      const rawConvId = conversationId
-        || detectActiveConversationId({ appDataDir, workspaceDir: effectiveWorkspace })
-        || state.lastConversationId
-        || convIndex.latestConversationId;
+      const rawConvId = isStandaloneHost
+        ? (conversationId || state.lastCodexScopeId || convIndex.latestConversationId || 'codex:default')
+        : (conversationId
+          || detectActiveConversationId({ appDataDir, workspaceDir: effectiveWorkspace })
+          || state.lastConversationId
+          || convIndex.latestConversationId);
       if (!hasExplicitId) {
-        resolvedSource = 'detected';
+        resolvedSource = isStandaloneHost ? 'exact' : 'detected';
       }
       const targetConvId = rawConvId ? convIndex.resolveRootId(rawConvId) : null;
       const convRecord = convIndex.allTopLevel.find((c) => c.conversationId === targetConvId) || null;
@@ -537,7 +715,9 @@ async function main() {
 
       activeConvRecord = convRecord;
       activeConversationId = targetConvId || null;
-      activeConversationTitle = convRecord?.title || (targetConvId ? targetConvId.slice(0, 8) : '当前对话');
+      activeConversationTitle = convRecord?.title
+        || convState.projectTitle
+        || (isStandaloneHost ? 'Codex 原型画布' : (targetConvId ? targetConvId.slice(0, 8) : '当前对话'));
       requestedSpecId = specId ?? convState.activeSpecId ?? state.activeSpecId;
       requestedViewport = convState.viewport || 'fit';
       specPreviewRelPath = convState.specPreviewRelPath || null;
@@ -755,7 +935,7 @@ async function main() {
       : [];
 
     const fullMeta = loadPluginMeta(store.statePath, activePluginRoot);
-    const pluginMeta = effectiveMode === 'global'
+    const pluginMeta = (effectiveMode === 'global' || isStandaloneHost)
       ? fullMeta
       : {
           name: fullMeta.name,
@@ -769,6 +949,8 @@ async function main() {
 
     return {
       surfaceMode: effectiveMode,
+      hostMode,
+      canvasUrl: preview.appUrl,
       previewOrigin: preview.origin,
       workspaceDir: effectiveWorkspace || null,
       activeConversationId,
@@ -811,6 +993,15 @@ async function main() {
     { name: 'design-studio', version: bootMeta.version },
     { capabilities: { tools: {}, resources: {} } },
   );
+
+  // Capture all registered tool handlers so standalone browser HTTP bridge can invoke app_* tools directly
+  const origRegisterTool = server.registerTool.bind(server);
+  server.registerTool = (name, config, handler) => {
+    if (typeof handler === 'function') {
+      localToolHandlers.set(name, handler);
+    }
+    return origRegisterTool(name, config, handler);
+  };
 
   registerAppResource(
     server,
@@ -905,6 +1096,7 @@ async function main() {
         viewport: z.string().optional().describe('视口预设 ID，如 fit / pc-1440 / pc-1280 / mobile-390'),
         conversationId: z.string().optional().describe('关联的对话 ID（省略时自动关联最近活跃对话）'),
         replacePages: z.boolean().optional().describe('为 true 时仅保留本次 pagePath / pages 传入的页面，自动收起本对话其余所有历史标签（不删除原文件）'),
+        openBrowser: z.boolean().optional().describe('仅在 Codex / 独立画布模式生效：未打开画布窗口时是否自动唤起本地浏览器（默认 true；传 true 可强制重新打开画布窗口）'),
       },
       _meta: {
         ui: {
@@ -928,27 +1120,48 @@ async function main() {
 
       const metaConvId = extractConversationIdFromExtra(extra);
       const resolvedPagePath = args.pagePath ? path.resolve(args.pagePath) : null;
+      const incomingPagePaths = [
+        ...(resolvedPagePath ? [resolvedPagePath] : []),
+        ...(Array.isArray(args.pages) ? args.pages.filter((p) => p?.path).map((p) => path.resolve(p.path)) : []),
+      ];
 
-      let fileOwnerConvId = null;
-      if (!args.conversationId && !metaConvId && resolvedPagePath) {
-        const idx = indexConversations({
-          appDataDir,
-          excludedRoots: getExcludedRoots(current),
+      let explicitConvId = null;
+      let conversationSource = 'detected';
+      let targetConvId = null;
+      let codexScopeMeta = null;
+
+      if (isStandaloneHost) {
+        codexScopeMeta = resolveCodexScope({
+          explicitId: args.conversationId || metaConvId || null,
           workspaceDir: nextWorkspace,
-          scopeFilter: 'all',
-          includeArchived: true,
-          maxConversations: 80,
+          pagePaths: incomingPagePaths,
+          state: current,
         });
-        const owner = idx.allTopLevel.find((c) => c.producedCount > 0 && c.artifacts.some((a) => a.path === resolvedPagePath))
-          || idx.allTopLevel.find((c) => c.artifacts.some((a) => a.path === resolvedPagePath));
-        if (owner) fileOwnerConvId = owner.conversationId;
-      }
+        explicitConvId = codexScopeMeta.scopeId;
+        targetConvId = codexScopeMeta.scopeId;
+        conversationSource = 'exact';
+      } else {
+        let fileOwnerConvId = null;
+        if (!args.conversationId && !metaConvId && resolvedPagePath) {
+          const idx = indexConversations({
+            appDataDir,
+            excludedRoots: getExcludedRoots(current),
+            workspaceDir: nextWorkspace,
+            scopeFilter: 'all',
+            includeArchived: true,
+            maxConversations: 80,
+          });
+          const owner = idx.allTopLevel.find((c) => c.producedCount > 0 && c.artifacts.some((a) => a.path === resolvedPagePath))
+            || idx.allTopLevel.find((c) => c.artifacts.some((a) => a.path === resolvedPagePath));
+          if (owner) fileOwnerConvId = owner.conversationId;
+        }
 
-      const explicitConvId = args.conversationId || metaConvId || fileOwnerConvId || null;
-      const conversationSource = (args.conversationId || metaConvId || fileOwnerConvId) ? 'exact' : 'detected';
-      const targetConvId = explicitConvId
-        || detectActiveConversationId({ appDataDir, workspaceDir: nextWorkspace })
-        || current.lastConversationId;
+        explicitConvId = args.conversationId || metaConvId || fileOwnerConvId || null;
+        conversationSource = (args.conversationId || metaConvId || fileOwnerConvId) ? 'exact' : 'detected';
+        targetConvId = explicitConvId
+          || detectActiveConversationId({ appDataDir, workspaceDir: nextWorkspace })
+          || current.lastConversationId;
+      }
 
       let extraPages = [];
       const shouldReplacePages = Boolean(args.replacePages);
@@ -1041,7 +1254,9 @@ async function main() {
             activeSpecId: resolvedSpec ? resolvedSpec.id : s.activeSpecId,
             specIdByPage: nextSpecByPage,
             viewportByPage: nextVpByPage,
-            ...(explicitConvId ? { lastConversationId: explicitConvId } : {}),
+            ...(explicitConvId
+              ? (isStandaloneHost ? { lastCodexScopeId: explicitConvId } : { lastConversationId: explicitConvId })
+              : {}),
             recentItems: resolvedPagePath ? recordRecentPage(s.recentItems, resolvedPagePath) : s.recentItems,
           };
           if (!targetConvId) return nextBase;
@@ -1079,6 +1294,13 @@ async function main() {
               ...s.conversationStates,
               [targetConvId]: {
                 ...prevConv,
+                ...(codexScopeMeta
+                  ? {
+                      projectTitle: codexScopeMeta.projectTitle || prevConv.projectTitle,
+                      workspaceDir: codexScopeMeta.scopeDir || prevConv.workspaceDir || nextWorkspace,
+                      updatedAtMs: Date.now(),
+                    }
+                  : {}),
                 activePagePath: nextActive,
                 extraPages: mergedExtra,
                 hiddenPages: nextHidden,
@@ -1113,6 +1335,10 @@ async function main() {
       }
 
       preview.emitReload('tool-open');
+      let openedBrowser = false;
+      if (isStandaloneHost && !noOpenBrowser && args.openBrowser !== false) {
+        openedBrowser = preview.openInBrowser(args.openBrowser === true);
+      }
       const snapshot = await buildCanvasSnapshot({
         surfaceMode: 'conversation',
         conversationId: targetConvId,
@@ -1121,7 +1347,10 @@ async function main() {
       });
 
       const summaryLines = [
-        `Design Studio 画布已更新（关联对话：${snapshot.activeConversationTitle}）。`,
+        `Design Studio 画布已更新（${isStandaloneHost ? '当前项目' : '关联对话'}：${snapshot.activeConversationTitle}）。`,
+        ...(isStandaloneHost
+          ? [`独立浏览器画布地址：${preview.appUrl}${openedBrowser ? '（已自动为你打开浏览器窗口）' : (preview.hasStandaloneClient() ? '（已实时刷新当前画布窗口）' : '')}`]
+          : []),
         `当前规范：${snapshot.activeSpec ? `${snapshot.activeSpec.name} (${snapshot.activeSpec.id})` : '未选定'}`,
         `当前页面：${snapshot.activePagePath || '未指定（欢迎页）'}`,
         `多页面数量：${snapshot.pages.length}`,
@@ -1605,20 +1834,40 @@ async function main() {
         };
       }
       const resolvedPage = args.pagePath ? path.resolve(args.pagePath) : null;
-      store.update((s) => ({
-        ...s,
-        globalState: {
-          ...s.globalState,
-          selectedConversationId: args.conversationId,
-          activePagePath: resolvedPage,
-          specPreviewRelPath: null,
-        },
-        recentItems: resolvedPage ? recordRecentPage(s.recentItems, resolvedPage) : s.recentItems,
-      }));
+      store.update((s) => {
+        const nextBase = {
+          ...s,
+          ...(isStandaloneHost && args.conversationId ? { lastCodexScopeId: args.conversationId } : {}),
+          globalState: {
+            ...s.globalState,
+            selectedConversationId: args.conversationId,
+            activePagePath: resolvedPage,
+            specPreviewRelPath: null,
+          },
+          recentItems: resolvedPage ? recordRecentPage(s.recentItems, resolvedPage) : s.recentItems,
+        };
+        if (isStandaloneHost && args.conversationId && resolvedPage) {
+          const prevConv = s.conversationStates?.[args.conversationId] || {};
+          return {
+            ...nextBase,
+            conversationStates: {
+              ...(s.conversationStates || {}),
+              [args.conversationId]: {
+                ...prevConv,
+                activePagePath: resolvedPage,
+                specPreviewRelPath: null,
+                updatedAtMs: Date.now(),
+              },
+            },
+          };
+        }
+        return nextBase;
+      });
       preview.emitReload('conversation-changed');
       const snapshot = await buildCanvasSnapshot({
-        surfaceMode: 'global',
+        surfaceMode: isStandaloneHost ? 'conversation' : 'global',
         conversationId: args.conversationId,
+        conversationSource: 'exact',
       });
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -2707,7 +2956,7 @@ async function main() {
               },
             }));
             if (!customUpdateFeedUrl) {
-              scheduleSelfRefresh();
+              scheduleSelfRefresh(hostMode);
             }
           } else {
             store.update((s) => ({
@@ -3027,6 +3276,35 @@ async function main() {
 
       store.update((s) => {
         const openedSet = new Set([nextPagePath, ...(stat.isDirectory() ? nextPages.map((p) => p.path) : [])].map((p) => path.resolve(p)));
+        if (isStandaloneHost) {
+          const scopeInfo = resolveCodexScope({
+            explicitId: null,
+            workspaceDir: s.workspaceDir,
+            pagePaths: [nextPagePath],
+            state: s,
+          });
+          const prevConv = s.conversationStates?.[scopeInfo.scopeId] || {};
+          return {
+            ...s,
+            lastCodexScopeId: scopeInfo.scopeId,
+            conversationStates: {
+              ...(s.conversationStates || {}),
+              [scopeInfo.scopeId]: {
+                ...prevConv,
+                projectTitle: scopeInfo.projectTitle || prevConv.projectTitle,
+                workspaceDir: scopeInfo.scopeDir || prevConv.workspaceDir,
+                updatedAtMs: Date.now(),
+                activePagePath: nextPagePath,
+                extraPages: mergePageLists(prevConv.extraPages, nextPages),
+                hiddenPages: Array.isArray(prevConv.hiddenPages)
+                  ? prevConv.hiddenPages.filter((p) => !openedSet.has(path.resolve(p)))
+                  : [],
+                specPreviewRelPath: null,
+              },
+            },
+            recentItems: recordRecentPage(s.recentItems, nextPagePath),
+          };
+        }
         const next = mutateScope(s, { surfaceMode, conversationId: ctx.conversationId }, (scope) => ({
           ...scope,
           ...(surfaceMode === 'global' ? { selectedConversationId: null } : {}),
@@ -3045,13 +3323,31 @@ async function main() {
 
       preview.emitReload('local-open');
       const snapshot = await buildCanvasSnapshot({
-        surfaceMode,
-        conversationId: ctx.conversationId,
-        conversationSource: ctx.conversationSource,
+        surfaceMode: isStandaloneHost ? 'conversation' : surfaceMode,
+        conversationId: isStandaloneHost ? undefined : ctx.conversationId,
+        conversationSource: isStandaloneHost ? 'exact' : ctx.conversationSource,
       });
       return {
         content: [{ type: 'text', text: `已打开：${nextPagePath}` }],
         structuredContent: snapshot,
+      };
+    },
+  );
+
+  server.registerTool(
+    'app_copy_to_clipboard',
+    {
+      title: '复制文本到系统剪贴板',
+      inputSchema: {
+        text: z.string(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args = {}) => {
+      const ok = await writeSystemClipboard(args.text || '');
+      return {
+        content: [{ type: 'text', text: ok ? 'ok' : 'failed' }],
+        structuredContent: { ok },
       };
     },
   );

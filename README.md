@@ -1,9 +1,9 @@
 <div align="center">
   <img src="assets/logo.svg" width="68" height="68" alt="Design Studio Logo" />
   <h1>Design Studio</h1>
-  <p><strong>面向产品经理的规范驱动 HTML 原型工作台（Antigravity 插件）</strong></p>
-  <p>开聊前多选设计规范 · 右侧免终端实时预览 · 多端画幅自动适配 · 自动规范体检 · 画布打钉子批注闭环</p>
-  <p><strong>v1.4.0 正式版</strong> | MIT License | macOS / Windows | 默认静默自动更新</p>
+  <p><strong>面向产品经理的规范驱动 HTML 原型工作台（支持 Antigravity &amp; OpenAI Codex）</strong></p>
+  <p>在线订阅团队设计规范 · 免终端多端实时画布 · 自动规范体检 · 画布打钉子批注闭环 · 默认静默自动更新</p>
+  <p><strong>v1.5.0 正式版</strong> | MIT License | macOS / Windows | Antigravity &amp; Codex 双宿主</p>
   <p>
     <a href="#核心能力">核心能力</a> ·
     <a href="#4-步上手流程">4 步上手流程</a> ·
@@ -87,7 +87,15 @@
 
 > 请帮我安装 Design Studio 插件：https://github.com/NoahDeng-byte/design-studio 。从最新的 GitHub Release 下载 `design-studio-*.zip` 发行包并解压，先阅读里面的 `INSTALL_AGENT.md`，将 `design-studio` 安装到 Antigravity 全局插件目录（`~/.gemini/config/plugins/design-studio`）。保留我已有的其他插件、设置和聊天记录，不要强制退出客户端，装完后核对版本号并用大白话告诉我怎么开始用。
 
-### 方式二：从压缩包安装（离线 / 内网分享）
+### 方式二：发给 Codex（桌面端 / 命令行）一键安装
+直接把下面这段话发给 Codex 即可：
+
+> 请帮我安装最新版的 Design Studio 插件：前往 https://github.com/NoahDeng-byte/design-studio 的最新正式发布页下载 `design-studio-*.zip` 并解压，阅读里面的 `INSTALL_AGENT.md` 并运行 `node scripts/install-codex.mjs` 为我配置到 Codex。装完后告诉我如何打开画布并接入设计规范。
+
+- 在 Codex 中，画完原型会自动打开独立的本地浏览器画布窗口（已打开时自动原位秒刷新，不重复弹标签），支持多端画幅切换、规范体检、在线订阅规范库，以及打钉子后一键复制修改指令贴回 Codex 精准改稿。
+- 同一台电脑同时使用 Antigravity 和 Codex 时，两边自动共享已订阅的设计规范库和静默自动更新。
+
+### 方式三：从压缩包手动安装（离线 / 内网分享）
 1. 从 [Releases](https://github.com/NoahDeng-byte/design-studio/releases) 下载最新 `design-studio-v*.zip` 并解压；
 2. 将 `design-studio` 文件夹放到 `~/.gemini/config/plugins/design-studio`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\design-studio`）；
 3. Antigravity 会自动发现并启用插件，左侧栏出现 **Design Studio** 图标即安装成功。
@@ -121,6 +129,7 @@
 
 完整版本记录请查看 [CHANGELOG.md](CHANGELOG.md)，或在插件内打开左侧 **Design Studio → 更新日志** 查看。
 
+- **v1.5.0（2026-12-23）**：正式适配 **OpenAI Codex**（桌面端与命令行）— 独立浏览器实时画布、无重开自动刷新、打钉子一键复制给 Codex 精准改稿、跨端共用在线规范库与内置一键安装器。
 - **v1.4.0（2026-12-23）**：上线「插件默认静默自动更新」— 发布至独立公开 GitHub 仓库，打开插件自动检测新版、校验完整性并平滑升级（失败自动回滚、个人数据隔离保留）。
 - **v1.3.0（2026-12-23）**：上线「在线规范库订阅」— 支持订阅 GitHub 设计规范仓库、精准只拉取规范目录、Figma 风格温和更新提醒与一键同步、规范卡片显示版本号与「更新记录」弹窗，并自动隐藏重复旧本地规范。
 - **v1.2.0（2026-12-14）**：支持在对话里直接让 AI 帮你清理画布多余标签、只保留正式定稿页面，右侧画布实时同步刷新（原文件安全保留）。

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 
@@ -419,6 +420,18 @@ export async function installPluginUpdate({
       // Cleanup backup & staging
       try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
 
+      // Best-effort sync of copied Codex skill if installed as a regular file (symlinks auto-sync)
+      try {
+        const srcSkill = path.join(resolvedPluginRoot, 'skills', 'design-studio', 'SKILL.md');
+        const codexSkill = path.join(os.homedir(), '.codex', 'skills', 'design-studio', 'SKILL.md');
+        if (fs.existsSync(srcSkill) && fs.existsSync(codexSkill)) {
+          const st = fs.lstatSync(codexSkill);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            fs.copyFileSync(srcSkill, codexSkill);
+          }
+        }
+      } catch {}
+
       return {
         ok: true,
         previousVersion: normalizeVersion(checkResult.currentVersion),
@@ -446,7 +459,8 @@ export async function installPluginUpdate({
 /**
  * Best-effort delayed MCP server refresh so the newly installed server code takes over cleanly.
  */
-export function scheduleSelfRefresh() {
+export function scheduleSelfRefresh(hostMode = 'antigravity') {
+  if (hostMode !== 'antigravity') return false;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
   if (!csrf) return false;
   const addr = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';

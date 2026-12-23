@@ -1,12 +1,13 @@
 {
   "name": "design-studio",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
-  "description": "Spec-driven HTML prototype canvas for Antigravity",
+  "description": "Spec-driven HTML prototype canvas for Antigravity and Codex",
   "scripts": {
     "build:ui": "node ui/build.mjs",
     "test": "node server/selftest.mjs",
+    "install:codex": "node scripts/install-codex.mjs",
     "release": "node scripts/release.mjs"
   },
   "dependencies": {

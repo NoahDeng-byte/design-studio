@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -418,15 +419,80 @@ function injectBridge(html) {
   return `${html}\n${scriptTag}`;
 }
 
+function isLocalOrigin(rawUrl, port) {
+  if (!rawUrl) return true;
+  try {
+    const u = new URL(rawUrl);
+    return (u.hostname === '127.0.0.1' || u.hostname === 'localhost') && String(u.port) === String(port);
+  } catch {
+    return false;
+  }
+}
+
+function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function launchUrlInBrowser(url) {
+  try {
+    if (process.platform === 'darwin') {
+      const child = spawn('open', [url], { stdio: 'ignore', detached: true });
+      child.unref();
+      return true;
+    }
+    if (process.platform === 'win32') {
+      const child = spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true, windowsHide: true });
+      child.unref();
+      return true;
+    }
+    const child = spawn('xdg-open', [url], { stdio: 'ignore', detached: true });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Start a localhost-only preview HTTP server for prototypes & spec packages.
+ * Start a localhost-only preview HTTP server for prototypes, spec packages,
+ * and optional standalone browser UI (used by Codex and other MCP hosts).
  */
-export async function startPreviewServer({ getContext }) {
+export async function startPreviewServer({
+  getContext,
+  getAppHtml,
+  onToolCall,
+  hostMode = 'antigravity',
+}) {
   const mounts = new Map(); // mountId -> dirPath
   const dirToMount = new Map();
   const sseClients = new Set();
+  const standaloneSseClients = new Set();
   const watchers = new Map(); // dirPath -> FSWatcher
+  const sessionToken = crypto.randomBytes(16).toString('hex');
   let debounceTimer = null;
+  let lastBrowserOpenAt = 0;
+  let boundPort = 0;
 
   function registerDirMount(dirPath) {
     const resolved = path.resolve(dirPath);
@@ -511,27 +577,87 @@ export async function startPreviewServer({ getContext }) {
     return null;
   }
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = decodeURIComponent(parsedUrl.pathname);
 
       if (pathname === '/__ds__/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify({ ok: true, hostMode, standaloneClients: standaloneSseClients.size }));
+        return;
+      }
+
+      if ((pathname === '/' || pathname === '/__ds__/app') && typeof getAppHtml === 'function') {
+        const html = getAppHtml({
+          hostMode,
+          token: sessionToken,
+          origin: `http://127.0.0.1:${boundPort}`,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(html);
+        return;
+      }
+
+      if (pathname === '/__ds__/tool') {
+        if (req.method !== 'POST') {
+          res.writeHead(405, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ isError: true, content: [{ type: 'text', text: 'Method Not Allowed' }] }));
+          return;
+        }
+        const reqToken = String(req.headers['x-ds-token'] || '');
+        const reqOrigin = req.headers.origin ? String(req.headers.origin) : '';
+        if (reqToken !== sessionToken || !isLocalOrigin(reqOrigin, boundPort) || typeof onToolCall !== 'function') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ isError: true, content: [{ type: 'text', text: 'Forbidden' }] }));
+          return;
+        }
+        let payload;
+        try {
+          payload = await readJsonBody(req);
+        } catch (parseErr) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ isError: true, content: [{ type: 'text', text: parseErr.message || 'Invalid JSON' }] }));
+          return;
+        }
+        const toolName = typeof payload?.name === 'string' ? payload.name.trim() : '';
+        const toolArgs = payload?.arguments && typeof payload.arguments === 'object' ? payload.arguments : {};
+        try {
+          const result = await onToolCall(toolName, toolArgs);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify(result || { content: [{ type: 'text', text: 'ok' }] }));
+        } catch (toolErr) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            isError: true,
+            content: [{ type: 'text', text: toolErr?.message || '工具执行失败' }],
+          }));
+        }
         return;
       }
 
       if (pathname === '/__ds__/events') {
+        const isStandaloneClient = parsedUrl.searchParams.get('client') === 'standalone';
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
           'Access-Control-Allow-Origin': '*',
         });
-        res.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
+        res.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now(), hostMode })}\n\n`);
         sseClients.add(res);
-        req.on('close', () => sseClients.delete(res));
+        if (isStandaloneClient) standaloneSseClients.add(res);
+        req.on('close', () => {
+          sseClients.delete(res);
+          standaloneSseClients.delete(res);
+        });
         return;
       }
 
@@ -662,7 +788,22 @@ export async function startPreviewServer({ getContext }) {
     port = typeof addr === 'object' && addr ? addr.port : 0;
   }
 
+  boundPort = port;
   const origin = `http://127.0.0.1:${port}`;
+  const appUrl = `${origin}/__ds__/app`;
+
+  function hasStandaloneClient() {
+    return standaloneSseClients.size > 0;
+  }
+
+  function openInBrowser(force = false) {
+    const now = Date.now();
+    if (!force && (standaloneSseClients.size > 0 || now - lastBrowserOpenAt < 4000)) {
+      return false;
+    }
+    lastBrowserOpenAt = now;
+    return launchUrlInBrowser(appUrl);
+  }
 
   function buildPageUrl(filePath) {
     const resolved = path.resolve(filePath);
@@ -686,12 +827,17 @@ export async function startPreviewServer({ getContext }) {
       try { res.end(); } catch {}
     }
     sseClients.clear();
+    standaloneSseClients.clear();
     await new Promise((resolve) => server.close(() => resolve()));
   }
 
   return {
     port,
     origin,
+    appUrl,
+    sessionToken,
+    hasStandaloneClient,
+    openInBrowser,
     buildPageUrl,
     buildSpecUrl,
     emitReload,

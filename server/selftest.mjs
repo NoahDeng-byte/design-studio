@@ -466,14 +466,15 @@ async function testMcpServerStdio(mockSpecRoot) {
     });
     assert.equal(globalState.structuredContent.surfaceMode, 'global');
     assert.equal(globalState.structuredContent.conversations.length, 4);
-    assert.equal(globalState.structuredContent.pluginMeta?.version, '1.4.0');
+    const currentPkgVersion = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8')).version;
+    assert.equal(globalState.structuredContent.pluginMeta?.version, currentPkgVersion);
     assert.ok(
       Array.isArray(globalState.structuredContent.pluginMeta?.releases)
-      && globalState.structuredContent.pluginMeta.releases.length >= 9,
+      && globalState.structuredContent.pluginMeta.releases.length >= 10,
       'Global snapshot should include full pluginMeta release history',
     );
     assert.equal(globalState.structuredContent.pluginUpdate?.autoUpdateEnabled, true);
-    assert.equal(convAState.structuredContent.pluginMeta?.version, '1.4.0');
+    assert.equal(convAState.structuredContent.pluginMeta?.version, currentPkgVersion);
     assert.equal(convAState.structuredContent.pluginMeta?.releases, undefined, 'Conversation snapshot should omit verbose releases array');
 
     // Toggle global filters to all projects + includeArchived -> 5 conversations
@@ -1339,6 +1340,184 @@ async function testPluginAutoUpdate() {
   console.log('✓ Plugin silent auto-update & SHA-256 protection test passed');
 }
 
+async function testCodexStandaloneHost(mockSpecRoot) {
+  const { installForCodex } = await import('../scripts/install-codex.mjs');
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-codex-host-'));
+  const fakeDataDir = path.join(sandbox, 'data');
+  const projectDir = path.join(sandbox, 'my-codex-proto');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const pageA = path.join(projectDir, 'admin-home.html');
+  const pageB = path.join(projectDir, 'mobile-order.html');
+  fs.writeFileSync(pageA, '<!doctype html><html><head><title>后台首页</title></head><body><button id="save">保存</button></body></html>');
+  fs.writeFileSync(pageB, '<!doctype html><html><head><title>手机点单</title></head><body><h1>扫码点餐</h1></body></html>');
+
+  // Seed mock global spec root in fakeDataDir so Codex server sees specs cleanly
+  fs.mkdirSync(fakeDataDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeDataDir, 'state.json'), JSON.stringify({
+    globalSpecRoots: [mockSpecRoot],
+    remoteSpecSources: [],
+    suppressDuplicateLocal: true,
+    autoUpdateEnabled: true,
+  }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      path.join(PLUGIN_ROOT, 'server', 'index.mjs'),
+      `--data-dir=${fakeDataDir}`,
+      '--host=codex',
+      '--no-open-browser',
+    ],
+  });
+  const client = new Client({ name: 'selftest-codex', version: '1.0.0' }, { capabilities: {} });
+  await client.connect(transport);
+
+  try {
+    // 1. open_design_canvas creates isolated codex:* project scope & exposes standalone browser URL
+    const opened = await client.callTool({
+      name: 'open_design_canvas',
+      arguments: {
+        workspaceDir: projectDir,
+        pagePath: pageA,
+        pages: [
+          { path: pageA, title: '后台首页' },
+          { path: pageB, title: '手机点单' },
+        ],
+      },
+    });
+    const snap = opened.structuredContent;
+    assert.equal(snap.hostMode, 'codex');
+    assert.ok(snap.activeConversationId.startsWith('codex:'), 'Codex scope must be isolated with codex: prefix');
+    assert.equal(snap.pages.length, 2);
+    assert.ok(snap.canvasUrl && snap.canvasUrl.endsWith('/__ds__/app'), 'Must return standalone canvasUrl');
+    assert.ok(opened.content[0].text.includes(snap.canvasUrl), 'Tool text response should surface canvasUrl');
+
+    // 2. Fetch standalone HTML at /__ds__/app and extract per-process CSRF token
+    const appResp = await fetch(snap.canvasUrl);
+    assert.equal(appResp.status, 200);
+    const appHtml = await appResp.text();
+    assert.ok(appHtml.includes('window.__DS_STANDALONE__'), 'Standalone HTML must inject boot payload');
+    const tokenMatch = appHtml.match(/"token":"([a-f0-9]+)"/);
+    assert.ok(tokenMatch && tokenMatch[1].length >= 16, 'Must inject session token');
+    const token = tokenMatch[1];
+
+    // 3. POST /__ds__/tool rejects missing or invalid token with 403
+    const toolEndpoint = `${snap.previewOrigin}/__ds__/tool`;
+    const noTokenResp = await fetch(toolEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'app_get_state', arguments: {} }),
+    });
+    assert.equal(noTokenResp.status, 403, 'Must reject missing X-DS-Token');
+
+    // 4. Rejects non-app_* tool calls over HTTP bridge
+    const forbiddenToolResp = await fetch(toolEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DS-Token': token },
+      body: JSON.stringify({ name: 'open_design_canvas', arguments: {} }),
+    });
+    const forbiddenToolJson = await forbiddenToolResp.json();
+    assert.equal(forbiddenToolJson.isError, true, 'HTTP bridge must restrict to app_* tools only');
+
+    // 5. Valid standalone browser tool calls: save pin -> mark sent -> Codex reads via get_design_pins!
+    const savePinResp = await fetch(toolEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DS-Token': token },
+      body: JSON.stringify({
+        name: 'app_save_pins',
+        arguments: {
+          surfaceMode: 'conversation',
+          pagePath: pageA,
+          pins: [{
+            id: 'codex-pin-1',
+            number: 1,
+            selector: '#save',
+            tag: 'button',
+            targetLabel: '按钮「保存」',
+            elementText: '保存',
+            outerHtmlSnippet: '<button id="save">保存</button>',
+            text: '改成「保存并发布」',
+            relX: 0.5,
+            relY: 0.5,
+            elRatioX: 0.5,
+            elRatioY: 0.5,
+            status: 'open',
+          }],
+        },
+      }),
+    });
+    const savePinJson = await savePinResp.json();
+    assert.equal(savePinJson.structuredContent.pins.length, 1);
+
+    const markSentResp = await fetch(toolEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DS-Token': token },
+      body: JSON.stringify({
+        name: 'app_update_conversation_pins',
+        arguments: {
+          surfaceMode: 'conversation',
+          action: 'mark_all_open_sent',
+          pagePaths: [pageA, pageB],
+        },
+      }),
+    });
+    const markSentJson = await markSentResp.json();
+    assert.equal(markSentJson.structuredContent.pins[0].status, 'sent');
+
+    // Model calls get_design_pins -> gets the exact pin saved from browser canvas
+    const modelPins = await client.callTool({
+      name: 'get_design_pins',
+      arguments: {},
+    });
+    assert.equal(modelPins.structuredContent.pins.length, 1);
+    assert.equal(modelPins.structuredContent.pins[0].text, '改成「保存并发布」');
+    assert.ok(modelPins.content[0].text.includes('#save'));
+
+    // 6. Global lobby lists Codex project cleanly
+    const lobbyResp = await fetch(toolEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DS-Token': token },
+      body: JSON.stringify({
+        name: 'app_get_state',
+        arguments: { surfaceMode: 'global' },
+      }),
+    });
+    const lobbyJson = await lobbyResp.json();
+    assert.equal(lobbyJson.structuredContent.conversations.length, 1);
+    assert.equal(lobbyJson.structuredContent.conversations[0].title, 'my-codex-proto');
+
+    // 7. Test Codex installer script against an isolated temp codexHome
+    const fakeCodexHome = path.join(sandbox, 'codex-home');
+    fs.mkdirSync(fakeCodexHome, { recursive: true });
+    const sampleToml = 'model = "test-model"\n\n[features]\nmemories = true\n\n[mcp_servers.other]\ncommand = "/bin/echo"\n';
+    fs.writeFileSync(path.join(fakeCodexHome, 'config.toml'), sampleToml, 'utf8');
+
+    const inst1 = installForCodex({
+      sourceRoot: PLUGIN_ROOT,
+      codexHome: fakeCodexHome,
+      targetDir: path.join(sandbox, 'fake-target'),
+    });
+    assert.equal(inst1.ok, true);
+    const tomlAfter = fs.readFileSync(path.join(fakeCodexHome, 'config.toml'), 'utf8');
+    assert.ok(tomlAfter.includes('model = "test-model"'), 'Must preserve existing top-level keys');
+    assert.ok(tomlAfter.includes('[mcp_servers.other]'), 'Must preserve other MCP servers');
+    assert.ok(tomlAfter.includes('[mcp_servers.design_studio]'), 'Must register design_studio MCP');
+    assert.ok(tomlAfter.includes('--host=codex'), 'Must pass --host=codex flag');
+    assert.ok(fs.existsSync(path.join(fakeCodexHome, 'config.toml.bak-design-studio')), 'Must write backup before modifying');
+    assert.ok(fs.existsSync(path.join(fakeCodexHome, 'skills', 'design-studio', 'SKILL.md')), 'Must install Codex SKILL.md');
+
+    // Idempotent uninstall restores clean config without touching other sections
+    installForCodex({ codexHome: fakeCodexHome, uninstall: true });
+    const tomlAfterUninstall = fs.readFileSync(path.join(fakeCodexHome, 'config.toml'), 'utf8');
+    assert.ok(!tomlAfterUninstall.includes('[mcp_servers.design_studio]'));
+    assert.ok(tomlAfterUninstall.includes('[mcp_servers.other]'));
+  } finally {
+    await client.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+  console.log('✓ Codex standalone browser host, CSRF guard, pin loop & installer test passed');
+}
+
 async function main() {
   const mockSpecRoot = createMockGlobalSpecRoot();
   try {
@@ -1347,6 +1526,7 @@ async function main() {
     await testPreviewHttp(mockSpecRoot);
     await testMcpServerStdio(mockSpecRoot);
     await testPluginAutoUpdate();
+    await testCodexStandaloneHost(mockSpecRoot);
     console.log('ALL SELFTESTS PASSED');
   } finally {
     fs.rmSync(mockSpecRoot, { recursive: true, force: true });

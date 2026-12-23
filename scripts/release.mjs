@@ -36,14 +36,19 @@ export function buildReleaseArtifacts(outDir) {
   try {
     fs.mkdirSync(path.join(targetDir, 'ui', 'dist'), { recursive: true });
     fs.mkdirSync(path.join(targetDir, 'server'), { recursive: true });
+    fs.mkdirSync(path.join(targetDir, 'scripts'), { recursive: true });
 
-    for (const f of ['plugin.json', 'package.json', 'mcp_config.json', 'releases.json', 'README.md', 'CHANGELOG.md', 'INSTALL_AGENT.md']) {
+    for (const f of ['plugin.json', 'package.json', 'mcp_config.json', '.mcp.json', 'releases.json', 'README.md', 'CHANGELOG.md', 'INSTALL_AGENT.md', 'LICENSE']) {
       const src = path.join(PLUGIN_ROOT, f);
       if (fs.existsSync(src)) fs.copyFileSync(src, path.join(targetDir, f));
     }
-    for (const d of ['assets', 'rules', 'skills']) {
+    for (const d of ['.codex-plugin', 'assets', 'rules', 'skills']) {
       const src = path.join(PLUGIN_ROOT, d);
       if (fs.existsSync(src)) fs.cpSync(src, path.join(targetDir, d), { recursive: true });
+    }
+    const codexInstaller = path.join(PLUGIN_ROOT, 'scripts', 'install-codex.mjs');
+    if (fs.existsSync(codexInstaller)) {
+      fs.copyFileSync(codexInstaller, path.join(targetDir, 'scripts', 'install-codex.mjs'));
     }
     for (const entry of fs.readdirSync(path.join(PLUGIN_ROOT, 'server'))) {
       if (!entry.endsWith('.mjs') || entry === 'selftest.mjs') continue;

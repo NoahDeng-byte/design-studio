@@ -5,8 +5,17 @@ import os from 'node:os';
 /**
  * Atomic JSON state persistence for Design Studio.
  */
-export function createStateStore(dataDir) {
-  const resolvedDir = dataDir || path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'design-studio');
+export function createStateStore(dataDir, { hostMode = 'antigravity' } = {}) {
+  const agyDefaultDir = path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'design-studio');
+  const standaloneDefaultDir = path.join(os.homedir(), '.design-studio');
+  let resolvedDir = dataDir;
+  if (!resolvedDir) {
+    if (hostMode !== 'antigravity' && !fs.existsSync(path.join(agyDefaultDir, 'state.json'))) {
+      resolvedDir = standaloneDefaultDir;
+    } else {
+      resolvedDir = agyDefaultDir;
+    }
+  }
   const statePath = path.join(resolvedDir, 'state.json');
 
   const defaultCandidates = [
@@ -33,6 +42,7 @@ export function createStateStore(dataDir) {
     viewportByPage: {},
     recentItems: [],
     lastConversationId: null,
+    lastCodexScopeId: null,
     conversationStates: {},
     globalState: {
       selectedConversationId: null,
@@ -72,6 +82,7 @@ export function createStateStore(dataDir) {
         viewportByPage: parsed.viewportByPage && typeof parsed.viewportByPage === 'object' ? parsed.viewportByPage : {},
         recentItems: Array.isArray(parsed.recentItems) ? parsed.recentItems : [],
         lastConversationId: typeof parsed.lastConversationId === 'string' ? parsed.lastConversationId : null,
+        lastCodexScopeId: typeof parsed.lastCodexScopeId === 'string' ? parsed.lastCodexScopeId : null,
         conversationStates: parsed.conversationStates && typeof parsed.conversationStates === 'object'
           ? parsed.conversationStates
           : {},

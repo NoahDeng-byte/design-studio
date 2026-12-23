@@ -1,0 +1,41 @@
+{
+  "name": "design-studio",
+  "version": "1.5.0",
+  "description": "面向产品经理的规范驱动 HTML 原型工作台：支持 Antigravity 与 Codex 双宿主，在线订阅团队设计规范库、独立浏览器实时画布预览、自动规范体检、画布打钉子批注闭环与默认静默自动更新。",
+  "author": {
+    "name": "Design Studio Team"
+  },
+  "homepage": "https://github.com/NoahDeng-byte/design-studio",
+  "repository": "https://github.com/NoahDeng-byte/design-studio",
+  "license": "MIT",
+  "keywords": [
+    "design-studio",
+    "prototype",
+    "html",
+    "design-system",
+    "specs",
+    "preview",
+    "annotations"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Design Studio",
+    "shortDescription": "规范驱动的 HTML 原型工作台",
+    "longDescription": "面向产品经理的规范驱动 HTML 原型工作台：在线订阅团队设计规范库、自动规范体检、独立浏览器多端实时画布预览、画布打钉子批注闭环与默认静默自动更新。",
+    "developerName": "Design Studio Team",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "按商家后台设计规范，帮我画一个优惠券列表页和新建页并在画布预览",
+      "按 POS 设计规范，帮我画一个收银点单页原型并在画布预览",
+      "按扫码点餐设计规范，帮我画一个手机点餐菜单页并在画布预览"
+    ],
+    "brandColor": "#00BE64",
+    "logo": "./assets/logo.svg"
+  }
+}
