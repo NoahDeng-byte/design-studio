@@ -6,14 +6,19 @@ import os from 'node:os';
  * Atomic JSON state persistence for Design Studio.
  */
 export function createStateStore(dataDir, { hostMode = 'antigravity' } = {}) {
-  const agyDefaultDir = path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'design-studio');
+  const agyLiveDir = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'design-studio');
+  const agyLegacyDir = path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'design-studio');
   const standaloneDefaultDir = path.join(os.homedir(), '.design-studio');
   let resolvedDir = dataDir;
   if (!resolvedDir) {
-    if (hostMode !== 'antigravity' && !fs.existsSync(path.join(agyDefaultDir, 'state.json'))) {
+    if (fs.existsSync(path.join(agyLiveDir, 'state.json'))) {
+      resolvedDir = agyLiveDir;
+    } else if (fs.existsSync(path.join(agyLegacyDir, 'state.json'))) {
+      resolvedDir = agyLegacyDir;
+    } else if (hostMode !== 'antigravity') {
       resolvedDir = standaloneDefaultDir;
     } else {
-      resolvedDir = agyDefaultDir;
+      resolvedDir = agyLiveDir;
     }
   }
   const statePath = path.join(resolvedDir, 'state.json');

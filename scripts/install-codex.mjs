@@ -16,13 +16,12 @@ function parseArg(argv, prefix) {
 }
 
 /**
- * Surgically remove [mcp_servers.<name>] and [mcp_servers.<name>.*] tables from a TOML string
- * without touching any other user settings or sections.
+ * Surgically remove a TOML section (and its subtables) without touching other settings.
  */
-export function removeTomlMcpSection(tomlText, serverName) {
+export function removeTomlTable(tomlText, tablePrefix) {
   const lines = String(tomlText || '').split(/\r?\n/);
-  const escaped = serverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const targetHeaderRe = new RegExp(`^\\s*\\[mcp_servers\\.(?:"${escaped}"|${escaped})(?:\\.[^\\]]+)?\\]\\s*(?:#.*)?$`);
+  const escaped = tablePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const targetHeaderRe = new RegExp(`^\\s*\\[${escaped}(?:\\.[^\\]]+)?\\]\\s*(?:#.*)?$`);
   const anyHeaderRe = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
 
   const out = [];
@@ -40,6 +39,82 @@ export function removeTomlMcpSection(tomlText, serverName) {
     }
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+}
+
+export function removeTomlMcpSection(tomlText, serverName) {
+  let next = removeTomlTable(tomlText, `mcp_servers.${serverName}`);
+  next = removeTomlTable(next, `mcp_servers."${serverName}"`);
+  return next;
+}
+
+function buildLocalMarketplaceFiles({ sourceRoot, codexHome, version }) {
+  const marketplaceName = 'design-studio-local';
+  const marketplaceRoot = path.join(codexHome, 'marketplaces', marketplaceName);
+  const pluginShellDir = path.join(marketplaceRoot, 'plugins', 'design-studio');
+
+  fs.rmSync(marketplaceRoot, { recursive: true, force: true });
+  fs.mkdirSync(path.join(marketplaceRoot, '.agents', 'plugins'), { recursive: true });
+  fs.mkdirSync(path.join(pluginShellDir, '.codex-plugin'), { recursive: true });
+  fs.mkdirSync(path.join(pluginShellDir, 'assets'), { recursive: true });
+  fs.mkdirSync(path.join(pluginShellDir, 'skills', 'design-studio'), { recursive: true });
+
+  const marketplaceJson = {
+    name: marketplaceName,
+    interface: {
+      displayName: 'Design Studio',
+    },
+    plugins: [
+      {
+        name: 'design-studio',
+        source: {
+          source: 'local',
+          path: './plugins/design-studio',
+        },
+        policy: {
+          installation: 'AVAILABLE',
+          authentication: 'ON_USE',
+        },
+        category: 'Productivity',
+      },
+    ],
+  };
+  fs.writeFileSync(
+    path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json'),
+    JSON.stringify(marketplaceJson, null, 2) + '\n',
+    'utf8',
+  );
+
+  // Build lightweight Codex plugin manifest (MCP is registered cleanly in config.toml to avoid duplicate servers)
+  let pluginMeta = {};
+  try {
+    pluginMeta = JSON.parse(fs.readFileSync(path.join(sourceRoot, '.codex-plugin', 'plugin.json'), 'utf8'));
+  } catch {}
+  delete pluginMeta.mcpServers;
+  pluginMeta.name = 'design-studio';
+  pluginMeta.version = version;
+  pluginMeta.skills = './skills/';
+  pluginMeta.interface = {
+    ...(pluginMeta.interface || {}),
+    displayName: 'Design Studio',
+    logo: './assets/logo.svg',
+    composerIcon: './assets/logo.svg',
+  };
+  fs.writeFileSync(
+    path.join(pluginShellDir, '.codex-plugin', 'plugin.json'),
+    JSON.stringify(pluginMeta, null, 2) + '\n',
+    'utf8',
+  );
+
+  const logoSrc = path.join(sourceRoot, 'assets', 'logo.svg');
+  if (fs.existsSync(logoSrc)) {
+    fs.copyFileSync(logoSrc, path.join(pluginShellDir, 'assets', 'logo.svg'));
+  }
+  const skillSrc = path.join(sourceRoot, 'skills', 'design-studio', 'SKILL.md');
+  if (fs.existsSync(skillSrc)) {
+    fs.copyFileSync(skillSrc, path.join(pluginShellDir, 'skills', 'design-studio', 'SKILL.md'));
+  }
+
+  return { marketplaceName, marketplaceRoot, pluginKey: `design-studio@${marketplaceName}` };
 }
 
 export function buildTomlMcpBlock({ serverName = 'design_studio', nodePath, serverScriptPath }) {
@@ -131,16 +206,24 @@ export function installForCodex({
   const configTomlPath = path.join(resolvedCodexHome, 'config.toml');
   const skillDir = path.join(resolvedCodexHome, 'skills', 'design-studio');
   const skillLinkPath = path.join(skillDir, 'SKILL.md');
+  const marketplaceName = 'design-studio-local';
+  const marketplaceDir = path.join(resolvedCodexHome, 'marketplaces', marketplaceName);
+  const pluginCacheDir = path.join(resolvedCodexHome, 'plugins', 'cache', marketplaceName);
   const serverName = 'design_studio';
 
   if (uninstall) {
     if (!dryRun) {
       if (fs.existsSync(configTomlPath)) {
-        const cur = fs.readFileSync(configTomlPath, 'utf8');
+        let cur = fs.readFileSync(configTomlPath, 'utf8');
         fs.writeFileSync(`${configTomlPath}.bak-design-studio`, cur, 'utf8');
-        fs.writeFileSync(configTomlPath, removeTomlMcpSection(cur, serverName), 'utf8');
+        cur = removeTomlMcpSection(cur, serverName);
+        cur = removeTomlTable(cur, `marketplaces.${marketplaceName}`);
+        cur = removeTomlTable(cur, `plugins."design-studio@${marketplaceName}"`);
+        fs.writeFileSync(configTomlPath, cur, 'utf8');
       }
       fs.rmSync(skillDir, { recursive: true, force: true });
+      fs.rmSync(marketplaceDir, { recursive: true, force: true });
+      fs.rmSync(pluginCacheDir, { recursive: true, force: true });
     }
     return { ok: true, action: 'uninstall', configTomlPath, skillDir };
   }
@@ -165,9 +248,18 @@ export function installForCodex({
     throw new Error(`源目录缺少 server/index.mjs：${resolvedSource}`);
   }
 
+  let version = '1.5.1';
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(resolvedSource, 'plugin.json'), 'utf8'));
+    if (manifest.version) version = String(manifest.version);
+  } catch {}
+
   const existingToml = fs.existsSync(configTomlPath) ? fs.readFileSync(configTomlPath, 'utf8') : '';
   const block = buildTomlMcpBlock({ serverName, nodePath, serverScriptPath });
   const nextToml = upsertCodexConfigToml(existingToml, block, serverName);
+
+  let marketplaceRoot = marketplaceDir;
+  let pluginKey = `design-studio@${marketplaceName}`;
 
   if (!dryRun) {
     if (installDir !== resolvedSource) {
@@ -196,13 +288,12 @@ export function installForCodex({
     } else {
       fs.copyFileSync(sourceSkillPath, skillLinkPath);
     }
-  }
 
-  let version = '1.5.0';
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(resolvedSource, 'plugin.json'), 'utf8'));
-    if (manifest.version) version = String(manifest.version);
-  } catch {}
+    // Build native local Codex plugin bundle so Design Studio visibly appears in Codex Plugins UI
+    const mp = buildLocalMarketplaceFiles({ sourceRoot: installDir, codexHome: resolvedCodexHome, version });
+    marketplaceRoot = mp.marketplaceRoot;
+    pluginKey = mp.pluginKey;
+  }
 
   return {
     ok: true,
@@ -212,6 +303,9 @@ export function installForCodex({
     reusedExistingDir: installDir === resolvedSource,
     configTomlPath,
     skillPath: skillLinkPath,
+    marketplaceName,
+    marketplaceRoot,
+    pluginKey,
     nodePath,
     serverScriptPath,
   };
@@ -250,6 +344,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!dryRun && codexHome === path.join(os.homedir(), '.codex')) {
     const codexBin = findCodexBinary();
     if (codexBin) {
+      try {
+        try {
+          execFileSync(codexBin, ['plugin', 'marketplace', 'add', res.marketplaceRoot], { encoding: 'utf8', timeout: 15000 });
+        } catch {
+          // Already registered
+        }
+        execFileSync(codexBin, ['plugin', 'add', res.pluginKey], { encoding: 'utf8', timeout: 15000 });
+        console.log(`[design-studio] 已注册到 Codex 插件列表：${res.pluginKey}`);
+      } catch (err) {
+        console.warn('[design-studio] 注册 Codex 插件卡片提示：', err.message);
+      }
       try {
         const out = execFileSync(codexBin, ['mcp', 'get', 'design_studio'], { encoding: 'utf8', timeout: 8000 });
         console.log('[design-studio] Codex CLI 验证通过：\n' + out.trim());

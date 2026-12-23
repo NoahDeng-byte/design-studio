@@ -1,6 +1,6 @@
 {
   "name": "design-studio",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "面向产品经理的规范驱动 HTML 原型工作台：支持 Antigravity 与 Codex 双宿主，在线订阅团队设计规范库、独立浏览器实时画布预览、自动规范体检、画布打钉子批注闭环与默认静默自动更新。",
   "author": {
     "name": "Design Studio Team"
@@ -36,6 +36,7 @@
       "按扫码点餐设计规范，帮我画一个手机点餐菜单页并在画布预览"
     ],
     "brandColor": "#00BE64",
-    "logo": "./assets/logo.svg"
+    "logo": "./assets/logo.svg",
+    "composerIcon": "./assets/logo.svg"
   }
 }

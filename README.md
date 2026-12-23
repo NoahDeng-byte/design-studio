@@ -3,7 +3,7 @@
   <h1>Design Studio</h1>
   <p><strong>面向产品经理的规范驱动 HTML 原型工作台（支持 Antigravity &amp; OpenAI Codex）</strong></p>
   <p>在线订阅团队设计规范 · 免终端多端实时画布 · 自动规范体检 · 画布打钉子批注闭环 · 默认静默自动更新</p>
-  <p><strong>v1.5.0 正式版</strong> | MIT License | macOS / Windows | Antigravity &amp; Codex 双宿主</p>
+  <p><strong>v1.5.1 正式版</strong> | MIT License | macOS / Windows | Antigravity &amp; Codex 双宿主</p>
   <p>
     <a href="#核心能力">核心能力</a> ·
     <a href="#4-步上手流程">4 步上手流程</a> ·
@@ -129,6 +129,7 @@
 
 完整版本记录请查看 [CHANGELOG.md](CHANGELOG.md)，或在插件内打开左侧 **Design Studio → 更新日志** 查看。
 
+- **v1.5.1（2026-12-23）**：Codex 安装器自动注册原生插件卡片（可在 Codex「插件」列表直接看到并 `@Design Studio`），并打通同机 Antigravity 在线设计规范库共享。
 - **v1.5.0（2026-12-23）**：正式适配 **OpenAI Codex**（桌面端与命令行）— 独立浏览器实时画布、无重开自动刷新、打钉子一键复制给 Codex 精准改稿、跨端共用在线规范库与内置一键安装器。
 - **v1.4.0（2026-12-23）**：上线「插件默认静默自动更新」— 发布至独立公开 GitHub 仓库，打开插件自动检测新版、校验完整性并平滑升级（失败自动回滚、个人数据隔离保留）。
 - **v1.3.0（2026-12-23）**：上线「在线规范库订阅」— 支持订阅 GitHub 设计规范仓库、精准只拉取规范目录、Figma 风格温和更新提醒与一键同步、规范卡片显示版本号与「更新记录」弹窗，并自动隐藏重复旧本地规范。

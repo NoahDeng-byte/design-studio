@@ -1,9 +1,25 @@
 {
-  "version": "1.5.0",
+  "version": "1.5.1",
   "releaseDate": "2026-12-23",
   "channel": "正式版",
-  "summary": "正式适配 OpenAI Codex（独立浏览器画布模式）：一套公开插件同时服务 Antigravity 与 Codex，支持自动弹开/无重开实时刷新画布、在线规范库跨端共用、画布打钉子一键复制给 Codex 精准修改与一键安装脚本。",
+  "summary": "Codex 桌面端原生插件卡片可见化与在线规范库跨端直通：Design Studio 现可直接出现在 Codex「插件」列表中并支持 @Design Studio 唤起，同时自动共享本机 Antigravity 已订阅的在线设计规范库。",
   "releases": [
+    {
+      "version": "1.5.1",
+      "date": "2026-12-23",
+      "title": "Codex 原生插件卡片展示与在线规范库直通共享",
+      "badge": "优化版",
+      "highlights": [
+        {
+          "category": "体验优化",
+          "text": "Codex 一键安装器新增本地插件市场自动注册，安装后 Design Studio（含专属图标与快捷提示）直接出现在 Codex 桌面端「插件」列表里，看得见、点得到，也可直接 @Design Studio 唤起"
+        },
+        {
+          "category": "问题修复",
+          "text": "修复同机双宿主的数据目录定位，使 Codex 启动时直接读取并共享 Antigravity 中已订阅的团队在线 GitHub 设计规范库，无需在 Codex 里重复订阅"
+        }
+      ]
+    },
     {
       "version": "1.5.0",
       "date": "2026-12-23",
