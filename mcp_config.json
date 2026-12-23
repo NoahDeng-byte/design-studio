@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "canvas": {
+      "command": "node",
+      "args": ["--no-warnings", "${PLUGIN_ROOT}/server/index.mjs", "--data-dir=${PLUGIN_DATA}"],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "design-studio",
+  "displayName": "Design Studio",
+  "description": "面向产品经理的规范驱动 HTML 原型工作台：在线订阅团队设计规范库、开聊前多选规范、右侧免终端多端实时预览、自动规范体检、画布打钉子批注闭环与默认静默自动更新。",
+  "version": "1.4.0",
+  "author": "Design Studio Team",
+  "homepage": "https://github.com/NoahDeng-byte/design-studio",
+  "repository": "https://github.com/NoahDeng-byte/design-studio",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "按商家后台设计规范，帮我画一个优惠券列表页和新建页并在画布预览",
+    "按 POS 设计规范，帮我画一个收银点单页原型并在画布预览",
+    "按扫码点餐设计规范，帮我画一个手机点餐菜单页并在画布预览"
+  ]
+}
